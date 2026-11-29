@@ -566,6 +566,9 @@ begin
     values (m.id, g.invite_par, g.jour, 'Invité(e) retiré(e) du souper du ' || _jour_fr(g.jour) || ' : ' || g.nom);
 end $$;
 
+-- Suggestion d'un repas. Depuis le 2026-11-29, la suggestion N'AJOUTE PLUS rien à la banque :
+-- elle est seulement reliée au repas de la banque qui porte le même nom (même clé), s'il existe.
+-- Pour ajouter aussi le repas à la banque : proposer_repas_et_plat (ci-dessous).
 create or replace function proposer_repas(p_jeton uuid, p_jour date, p_titre text, p_ingredients text, p_choisir boolean)
 returns uuid language plpgsql security definer set search_path = public as $$
 declare m membres := _qui(p_jeton); nid uuid;
@@ -573,7 +576,34 @@ begin
   if coalesce(trim(p_titre), '') = '' then raise exception 'Indique le nom du repas.'; end if;
   if p_jour < _aujourdhui() then raise exception 'Cette journée est passée.'; end if;
   insert into suggestions (jour, titre, ingredients, propose_par, plat)
-    values (p_jour, trim(p_titre), coalesce(trim(p_ingredients), ''), m.id, _plat_pour(m.id, p_titre, p_ingredients)) returning id into nid;
+    values (p_jour, trim(p_titre), coalesce(trim(p_ingredients), ''), m.id,
+            (select id from plats where cle = _cle_plat(p_titre))) returning id into nid;
+  insert into journal (par, membre, jour, texte)
+    values (m.id, m.id, p_jour, 'Suggestion pour le souper du ' || _jour_fr(p_jour) || ' : ' || trim(p_titre));
+  if p_choisir then perform _choisir(m, nid); end if;
+  return nid;
+end $$;
+
+-- Suggestion d'un repas qui n'est pas dans la banque ET ajout de ce repas à la banque, d'un seul coup
+-- (si une vérification échoue, rien n'est enregistré). Tout membre peut le faire.
+-- Obligatoires : le nom, les ingrédients principaux et au moins un article d'épicerie.
+create or replace function proposer_repas_et_plat(p_jeton uuid, p_jour date, p_titre text, p_ingredients text,
+                                                  p_articles text[], p_choisir boolean)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare m membres := _qui(p_jeton); pid uuid; nid uuid;
+begin
+  if coalesce(trim(p_titre), '') = '' then raise exception 'Indique le nom du repas.'; end if;
+  if p_jour < _aujourdhui() then raise exception 'Cette journée est passée.'; end if;
+  if coalesce(trim(p_ingredients), '') = '' then
+    raise exception 'Indique les ingrédients principaux pour ajouter ce repas à la banque.';
+  end if;
+  if not exists (select 1 from unnest(coalesce(p_articles, '{}')) a where trim(coalesce(a, '')) <> '') then
+    raise exception 'Indique au moins un article d''épicerie pour ajouter ce repas à la banque.';
+  end if;
+  -- Mêmes vérifications que la fenêtre de la banque (nom trop long, déjà dans la banque, 60 articles au plus).
+  pid := enregistrer_plat(p_jeton, null, p_titre, p_ingredients, p_articles);
+  insert into suggestions (jour, titre, ingredients, propose_par, plat)
+    values (p_jour, trim(p_titre), trim(p_ingredients), m.id, pid) returning id into nid;
   insert into journal (par, membre, jour, texte)
     values (m.id, m.id, p_jour, 'Suggestion pour le souper du ' || _jour_fr(p_jour) || ' : ' || trim(p_titre));
   if p_choisir then perform _choisir(m, nid); end if;
@@ -978,7 +1008,8 @@ grant execute on function list_membres(), connexion(text, text), deconnexion(uui
   ajouter_membre(uuid, text, text, text, boolean), supprimer_membre(uuid, text),
   enregistrer_heure_souper(uuid, date, text), enregistrer_presence_maison(uuid, text, date, text, text),
   enregistrer_presence(uuid, text, date, text, text), enregistrer_invite(uuid, uuid, date, text, text[], text[]),
-  supprimer_invite(uuid, uuid), proposer_repas(uuid, date, text, text, boolean), choisir_repas(uuid, uuid),
+  supprimer_invite(uuid, uuid), proposer_repas(uuid, date, text, text, boolean),
+  proposer_repas_et_plat(uuid, date, text, text, text[], boolean), choisir_repas(uuid, uuid),
   retirer_choix(uuid, date), supprimer_suggestion(uuid, uuid), voter_repas(uuid, uuid), retirer_vote(uuid, date),
   enregistrer_plat(uuid, uuid, text, text, text[]), ajouter_plats(uuid, text[]), supprimer_plat(uuid, uuid),
   enregistrer_profil(uuid, text, text, text, text[], text[]), changer_nip(uuid, text), reinitialiser_nip(uuid, text),

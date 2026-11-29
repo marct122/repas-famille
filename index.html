@@ -125,6 +125,9 @@ label.chk{display:flex;gap:8px;align-items:center;margin:12px 0;font-weight:600}
 .vote-zone{border:1.5px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
 .vote-zone-t{font-weight:800;font-size:1.05rem;margin-bottom:2px}
 .sugg-btn{margin-bottom:10px}
+.banque-bas{margin-top:14px}
+.toggle-banque[hidden]{display:none}
+.toggle-banque.on{background:var(--ok-bg);color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ok)}
 /* Banque de repas, recherche en temps réel, épicerie */
 .choix-banque{margin-top:6px}
 .choix-info{margin:2px 0 4px}
@@ -768,11 +771,31 @@ const Demo = (() => {
       const m = qui(p_jeton);
       if (!p_titre) err('Indique le nom du repas.');
       if (p_jour < today()) err('Cette journée est passée.');
-      const s = {id:uid(), jour:p_jour, titre:p_titre, ingredients:p_ingredients || '', propose_par:m.id, cree:now(), choisi:false, choisi_par:null, choisi_le:null, plat:platPourDans(db, m.id, p_titre, p_ingredients)};
+      // Comme supabase.sql : la suggestion est seulement reliée au repas de la banque de même clé (rien n'est ajouté).
+      const pl = clePlat(p_titre) ? db.plats.find(x => x.cle === clePlat(p_titre)) : null;
+      const s = {id:uid(), jour:p_jour, titre:p_titre, ingredients:p_ingredients || '', propose_par:m.id, cree:now(), choisi:false, choisi_par:null, choisi_le:null, plat:pl ? pl.id : null};
       db.suggestions.push(s);
       log(m.id, m.id, p_jour, `Suggestion pour le souper du ${jourLong(p_jour)} : ${p_titre}`);
       if (p_choisir) choisir(m, s);
       return s.id;
+    },
+    // Suggestion + ajout du repas à la banque, d'un seul coup (mêmes règles et messages que supabase.sql).
+    proposer_repas_et_plat({p_jeton, p_jour, p_titre, p_ingredients, p_articles, p_choisir}){
+      const m = qui(p_jeton), titre = String(p_titre || '').trim(), ingr = String(p_ingredients || '').trim();
+      if (!titre) err('Indique le nom du repas.');
+      if (p_jour < today()) err('Cette journée est passée.');
+      if (!ingr) err('Indique les ingrédients principaux pour ajouter ce repas à la banque.');
+      if (!(p_articles || []).some(a => String(a || '').trim())) err('Indique au moins un article d\'épicerie pour ajouter ce repas à la banque.');
+      // Copie de la base : si une vérification échoue, rien n'est gardé (comme une transaction).
+      const copie = JSON.parse(JSON.stringify(db));
+      try {
+        const pid = F.enregistrer_plat({p_jeton, p_id:null, p_nom:titre, p_ingredients:ingr, p_articles});
+        const s = {id:uid(), jour:p_jour, titre, ingredients:ingr, propose_par:m.id, cree:now(), choisi:false, choisi_par:null, choisi_le:null, plat:pid};
+        db.suggestions.push(s);
+        log(m.id, m.id, p_jour, `Suggestion pour le souper du ${jourLong(p_jour)} : ${titre}`);
+        if (p_choisir) choisir(m, s);
+        return s.id;
+      } catch(e){ db = copie; throw e; }
     },
     choisir_repas({p_jeton, p_id}){ const m = qui(p_jeton); const s = db.suggestions.find(x => x.id === p_id); if (!s) err('Suggestion introuvable.'); choisir(m, s); return null; },
     retirer_choix({p_jeton, p_jour}){
@@ -910,12 +933,37 @@ function chercherPlats(q){
 function htmlChoixBanque(q){
   const t = String(q || '').trim(); if (!t) return '';
   const k = clePlat(t), trouves = chercherPlats(t), exact = k && (S.data.plats || []).find(x => x.cle === k);
-  if (!trouves.length) return '<div class="small choix-info">✨ Nouveau repas : il sera ajouté à la banque.</div>';
+  if (!trouves.length) return '<div class="small choix-info">✨ Pas dans la banque. Pour l’y garder, touche « Ajouter aussi ce repas à la banque ».</div>';
   const vus = trouves.slice(0, 8);
   return `<div class="small choix-info">${exact ? '✓ Déjà dans la banque.' : 'Dans la banque (touche pour choisir) :'}</div>
     <div class="choix-liste">${vus.map(pl => `<button type="button" class="choix${exact && pl.id === exact.id ? ' on' : ''}" data-a="choisir-plat" data-id="${pl.id}"><b>${esc(pl.nom)}</b>${pl.ingredients ? `<span class="small"> · ${esc(pl.ingredients)}</span>` : ''}</button>`).join('')}</div>
     ${trouves.length > 8 ? `<div class="small">… et ${trouves.length - 8} autre${trouves.length - 8 > 1 ? 's' : ''} : précise ta recherche.</div>` : ''}
-    ${exact ? '' : '<div class="small choix-info">Pas dans la liste ? Continue d’écrire : le repas sera ajouté à la banque.</div>'}`;
+    ${exact ? '' : '<div class="small choix-info">Pas dans la liste ? Continue d’écrire ton repas.</div>'}`;
+}
+// Fenêtre « Suggérer un repas de la banque » : la liste filtrée par la recherche, le repas choisi en vert.
+function listeSuggBanque(j, q, choisi){
+  const tous = platsTries();
+  if (!tous.length) return `<p class="muted">La banque est vide.</p><button type="button" class="btn ghost sm" data-a="suggerer" data-j="${j}" data-hors="1">✏️ Suggérer un repas hors banque</button>`;
+  const t = String(q || '').trim(), liste = t ? chercherPlats(t) : tous;
+  if (!liste.length) return `<p class="muted">Aucun repas ne correspond.</p><button type="button" class="btn ghost sm" data-a="suggerer" data-j="${j}" data-hors="1" data-nom="${esc(t)}">✏️ Suggérer « ${esc(t)} » hors banque</button>`;
+  return `<div class="choix-liste">${liste.map(pl => `<button type="button" class="choix${pl.id === choisi ? ' on' : ''}" data-a="sb-plat" data-id="${pl.id}" aria-pressed="${pl.id === choisi}"><b>${esc(pl.nom)}</b>${pl.ingredients ? `<span class="small"> · ${esc(pl.ingredients)}</span>` : ''}</button>`).join('')}</div>`;
+}
+// Formulaire hors banque : la case « Ajouter aussi ce repas à la banque » et ses champs obligatoires.
+// Si le nom tapé est déjà dans la banque, la case est désactivée (pas de doublon).
+// Le bouton « Ajouter aussi ce repas à la banque » est un interrupteur : la valeur est dans le champ caché « banque ».
+function majAjoutBanque(f){
+  const k = clePlat(f.elements.titre.value), deja = !!(k && (S.data.plats || []).find(x => x.cle === k));
+  const c = f.elements.banque, b = f.querySelector('.toggle-banque'), bloc = f.querySelector('.ajout-banque'); if (!c || !b || !bloc) return;
+  if (deja) c.value = '';
+  const on = c.value === '1';
+  b.hidden = deja;
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', on);
+  b.textContent = on ? '✓ Sera ajouté à la banque (toucher pour annuler)' : '➕ Ajouter aussi ce repas à la banque';
+  f.querySelector('.ajout-deja').hidden = !deja;
+  bloc.hidden = !on;
+  f.elements.ingredients.required = on;
+  f.elements.articles.required = on;
 }
 // Liste de la fenêtre « Banque de repas » (filtrée par la recherche).
 function listeBanque(q){
@@ -1287,7 +1335,6 @@ function vueRepas(){
       : '');
   } else liste = sug.map(s => carteSugg(j, s, parent)).join('');
   return `${enTete('Repas', 'Suggère un souper et vote pour ton préféré. Les parents décident.')}
-    <div style="margin-top:8px"><button type="button" class="btn full" data-a="banque">📚 Banque de repas (${(S.data.plats || []).length}) — nos idées de soupers</button></div>
     <div class="chips">${jours.map(x => `<button class="chip${x === j ? ' on' : ''}" data-a="repas-jour" data-j="${x}">${cap(jourAbr(x))}<b>${jourNum(x)}</b><span class="dot">${repasChoisi(x) ? '✅' : suggDu(x).length ? '💡' : ''}</span></button>`).join('')}</div>
     <div class="card"><h3>🍽️ Souper · ${cap(jourLong(j))}</h3>
       <label class="f">Heure du souper</label>
@@ -1295,22 +1342,39 @@ function vueRepas(){
         ? `<div class="actions" style="margin-top:4px"><button type="button" id="heure-souper" class="time-display" data-a="ouvrir-heure" data-j="${j}" aria-label="Choisir l’heure du souper, format 24 heures"><span>${heure ? esc(heure) : 'HH:MM'}</span><span aria-hidden="true">🕒</span></button></div>`
         : `<div style="margin-top:4px">${heure ? '🕒 <b>' + esc(heure) + '</b>' : '<span class="small">Pas encore fixée</span>'}</div>
            <div class="hint">Seuls les parents peuvent fixer l'heure du souper.</div>`}
-      ${r ? '' : `<div style="margin-top:10px">${boutonSuggestion(j, sug)}</div>`}
+      ${r || j < today() ? '' : `<div style="margin-top:10px">
+        <button type="button" class="btn ghost full sugg-btn" data-a="sugg-banque" data-j="${j}">📚 Suggérer un repas de la banque</button>
+        <button type="button" class="btn ghost full sugg-btn" data-a="suggerer" data-j="${j}" data-hors="1">✏️ Suggérer un repas hors banque</button></div>`}
       <div class="small">Présents ou en attente : ${conv.length ? esc(conv.map(c => c.label).join(', ')) : 'personne pour l\'instant'}</div>
       ${liste}
-    </div>`;
+    </div>
+    <button type="button" class="btn ghost full banque-bas" data-a="banque">📚 Banque de repas (${(S.data.plats || []).length}) — consultation et modification</button>`;
 }
 // Le formulaire de suggestion, partagé par la page Repas et la fenêtre ouverte depuis l'accueil.
 // Il porte son jour (data-j) : l'envoi ne dépend donc pas du jour choisi dans la page Repas.
-function formSuggestion(j){
+// hors = formulaire « Repas hors banque » de la page Repas : les ingrédients n'apparaissent qu'avec le bouton
+// « Ajouter aussi ce repas à la banque », et « Ajouter » fait du repas le souper du jour (parent).
+// Sans hors (Accueil) : ingrédients toujours visibles et case « Décider tout de suite », comme avant.
+function formSuggestion(j, nom = '', hors = false){
   const parent = moi().parent;
-  return `<form data-f="sugg" data-j="${j}">
-        <label class="f" for="s-t">Repas</label><input type="text" id="s-t" name="titre" required maxlength="80" placeholder="Exemple : Tacos au poulet" autocomplete="off">
-        <div class="choix-banque" aria-live="polite"></div>
-        <label class="f" for="s-i">Ingrédients principaux</label><input type="text" id="s-i" name="ingredients" maxlength="200" placeholder="Exemple : poulet, tortillas, fromage, salsa" autocomplete="off">
-        <div class="hint">Les ingrédients servent aux alertes 🚩 et ⚠️ selon les profils.</div>
+  const ingredients = `<label class="f" for="s-i">Ingrédients principaux</label><input type="text" id="s-i" name="ingredients" maxlength="200" placeholder="Exemple : poulet, tortillas, fromage, salsa" autocomplete="off">
+        <div class="hint">Les ingrédients servent aux alertes 🚩 et ⚠️ selon les profils.</div>`;
+  return `<form data-f="sugg" data-j="${j}"${hors ? ' data-hors="1"' : ''}>
+        <label class="f" for="s-t">Repas</label><input type="text" id="s-t" name="titre" required maxlength="80" placeholder="Exemple : Tacos au poulet" autocomplete="off" value="${esc(nom)}">
+        <div class="choix-banque" aria-live="polite">${nom ? htmlChoixBanque(nom) : ''}</div>
+        ${hors ? '' : ingredients}
+        <input type="hidden" name="banque" value="">
+        <button type="button" class="btn ghost full toggle-banque" data-a="toggle-banque" aria-pressed="false" style="margin-top:12px">➕ Ajouter aussi ce repas à la banque</button>
+        <div class="small ajout-deja" hidden>✓ Ce repas est déjà dans la banque : pas besoin de l’ajouter.</div>
+        <div class="ajout-banque" hidden>
+          <div class="hint">Pour la banque, les <b>ingrédients principaux</b> et au moins <b>un article d’épicerie</b> sont obligatoires.</div>
+          ${hors ? ingredients : ''}
+          <label class="f" for="s-a">🛒 Articles d’épicerie</label><textarea id="s-a" name="articles" rows="5" placeholder="Exemple :&#10;Tortillas 10 po&#10;Poitrines de poulet 1 kg&#10;Salsa 650 ml"></textarea>
+          <div class="hint">Un article par ligne.</div>
+        </div>
         <div class="apercu" style="margin-top:8px"></div>
-        ${parent ? '<label class="chk"><input type="checkbox" name="choisir"> Décider ce repas tout de suite (sans vote)</label>' : ''}
+        ${parent && !hors ? '<label class="chk"><input type="checkbox" name="choisir"> Décider ce repas tout de suite (sans vote)</label>' : ''}
+        ${parent && hors ? '<div class="hint" style="margin-top:10px">« Ajouter » en fait <b>le souper</b> de ce jour (sans vote).</div>' : ''}
         <button class="btn full" style="margin-top:10px">${parent ? 'Ajouter' : 'Suggérer'}</button>
       </form>`;
 }
@@ -1515,9 +1579,20 @@ const FEUILLES = {
     return {titre:esc(cap(jourLong(j))),
       corps:`${j >= today() ? `<div class="card"><h3>✋ Mes réponses</h3>${blocReponse(id, j, 'souper', 'Mon souper')}${blocReponse(id, j, 'lunch', 'Mon lunch')}</div>` : ''}${carteSouper(j)}${carteLunch(j)}`};
   },
-  suggestion({j}){
-    return {titre:`💡 Suggestion de repas — ${esc(jourLong(j))}`, form:true,
-      corps:`<div class="card">${formSuggestion(j)}</div>`};
+  suggestion({j, hors, nom}){
+    return {titre:hors ? `✏️ Repas hors banque — ${esc(jourLong(j))}` : `💡 Suggestion de repas — ${esc(jourLong(j))}`, form:true,
+      corps:`<div class="card">${formSuggestion(j, nom || '', !!hors)}</div>`};
+  },
+  // Choisir un repas dans la banque : un seul toucher.
+  // Parent : le repas devient le souper décidé du jour. Enfant : il devient une suggestion.
+  suggestion_banque({j}){
+    const parent = moi().parent;
+    return {titre:`📚 Repas de la banque — ${esc(jourLong(j))}`, form:true,
+      corps:`<div class="card"><form data-f="sugg-banque" data-j="${j}">
+        <div class="hint" style="margin:0 0 8px">${parent ? 'Touche un repas : il devient <b>le souper</b> de ce jour (sans vote).' : 'Touche un repas pour le <b>suggérer</b>.'}</div>
+        <input type="text" data-sb-q enterkeyhint="search" placeholder="Chercher un repas ou un ingrédient" autocomplete="off" aria-label="Chercher dans la banque">
+        <div class="sb-liste" style="margin-top:8px">${listeSuggBanque(j, '', '')}</div>
+      </form></div>`};
   },
   banque(){
     return {titre:`📚 Banque de repas (${(S.data.plats || []).length})`, form:true,
@@ -1637,7 +1712,7 @@ const FEUILLES = {
   }
 };
 // Fenêtres qui contiennent une saisie : le rafraîchissement automatique ne les redessine pas.
-const FEUILLES_SAISIE = ['invite','profil','nip','presence_maison','mes_heures','suggestion','banque','plat','plats_multi'];
+const FEUILLES_SAISIE = ['invite','profil','nip','presence_maison','mes_heures','suggestion','suggestion_banque','banque','plat','plats_multi'];
 function ouvrir(type, args){ S.sheet = {type, ...args}; dessinerFeuille(); }
 function fermer(){ S.sheet = null; $('#sheet').hidden = true; $('#sheet-card').innerHTML = ''; }
 function dessinerFeuille(){
@@ -1758,10 +1833,31 @@ document.addEventListener('click', async e => {
     case 'replier-reponses': S.modif = false; render(); break;
     case 'day': ouvrir('day', {j:d.j}); break;
     case 'invite': ouvrir('invite', {j:d.j}); break;
-    case 'suggerer': ouvrir('suggestion', {j:d.j}); break;
-    case 'choisir-plat': {
-      // Un repas de la banque touché sous « Repas » : on remplit le nom et ses ingrédients.
+    case 'suggerer': {
+      ouvrir('suggestion', {j:d.j, hors:!!d.hors, nom:d.nom || ''});
+      const f = $('#sheet-card form[data-f="sugg"]'); if (f) majAjoutBanque(f);
+      break;
+    }
+    case 'sugg-banque': ouvrir('suggestion_banque', {j:d.j}); break;
+    case 'toggle-banque': {
+      const f = el.closest('form'); if (!f) break;
+      f.elements.banque.value = f.elements.banque.value === '1' ? '' : '1';
+      majAjoutBanque(f);
+      if (f.elements.banque.value === '1') (f.dataset.hors ? f.elements.ingredients : f.elements.articles).focus();
+      break;
+    }
+    case 'sb-plat': {
+      // Un repas touché dans la fenêtre « Repas de la banque » : un seul toucher suffit.
       const f = el.closest('form'), pl = platParId(d.id); if (!f || !pl) break;
+      await prendreRepasBanque(f.dataset.j, pl, el);
+      break;
+    }
+    case 'choisir-plat': {
+      const f = el.closest('form'), pl = platParId(d.id); if (!f || !pl) break;
+      // Formulaire « Repas hors banque » (page Repas) : toucher un repas de la banque
+      // fait la même chose que dans la fenêtre « Repas de la banque ».
+      if (f.dataset.hors){ await prendreRepasBanque(f.dataset.j, pl, el); break; }
+      // Accueil : on remplit le nom et ses ingrédients.
       f.elements.titre.value = pl.nom;
       if (pl.ingredients) f.elements.ingredients.value = pl.ingredients;
       f.elements.titre.dispatchEvent(new Event('input', {bubbles:true}));
@@ -1841,21 +1937,41 @@ document.addEventListener('submit', async e => {
   const f = e.target; if (!f.dataset.f) return;
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f));
-  const btn = f.querySelector('button'); if (btn) btn.disabled = true;
+  // Le bouton d'envoi (pas un bouton de liste comme les repas de la banque).
+  const btn = f.querySelector('button:not([type=button])') || f.querySelector('button'); if (btn) btn.disabled = true;
   let ok = false;
   switch (f.dataset.f){
     case 'sugg': {
       // Si le repas est déjà dans la banque (même clé), on prend son nom et, au besoin, ses ingrédients.
       const pl = clePlat(v.titre) ? (S.data.plats || []).find(x => x.cle === clePlat(v.titre)) : null;
       const titre = pl ? pl.nom : v.titre.trim(), ingr = (v.ingredients || '').trim() || (pl ? pl.ingredients : '');
-      // Doublon le même jour (même clé que la banque : « Tacos poulet » = « Tacos au poulet ») : on avertit, on laisse ajouter.
+      // Case « Ajouter aussi ce repas à la banque » : ingrédients et au moins un article obligatoires.
+      const avecBanque = !pl && !!v.banque;
+      const articles = String(v.articles || '').split('\n').map(x => x.trim()).filter(Boolean);
+      if (avecBanque && !ingr){ toast('Indique les ingrédients principaux pour ajouter ce repas à la banque.'); f.elements.ingredients.focus(); break; }
+      if (avecBanque && !articles.length){ toast('Indique au moins un article d’épicerie pour ajouter ce repas à la banque.'); f.elements.articles.focus(); break; }
+      // Page Repas (hors banque) : pour un parent, « Ajouter » décide le souper. Accueil : la case « Décider ».
+      const decider = f.dataset.hors ? !!moi().parent : !!v.choisir;
+      const msg = decider ? `✅ ${titre} : c'est le souper!` : '💡 Suggestion ajoutée';
       const cle = x => clePlat(x) || norm(x).trim();
-      const dbl = S.data.suggestions.find(x => x.jour === f.dataset.j && cle(x.titre) === cle(titre));
-      if (dbl && !(await demander({titre:'Repas déjà suggéré', message:`${dbl.titre} est déjà suggéré ce jour-là.${voteOuvert(f.dataset.j) ? ' Vote plutôt pour lui!' : ''} Ajouter quand même ?`, oui:'Ajouter quand même'}))) break;
-      ok = await act('proposer_repas', {p_jour:f.dataset.j, p_titre:titre, p_ingredients:ingr, p_choisir:!!v.choisir}, v.choisir ? '✅ Repas décidé' : '💡 Suggestion ajoutée');
+      const deja = S.data.suggestions.find(x => x.jour === f.dataset.j && cle(x.titre) === cle(titre));
+      if (decider && deja && !avecBanque){
+        // Déjà suggéré ce jour-là : on décide cette suggestion, sans doublon.
+        ok = await act('choisir_repas', {p_id:deja.id}, msg);
+        if (ok && S.sheet && S.sheet.type === 'suggestion') fermer();
+        break;
+      }
+      if (!(await confirmerDoublonJour(f.dataset.j, titre))) break;
+      ok = avecBanque
+        ? await act('proposer_repas_et_plat', {p_jour:f.dataset.j, p_titre:titre, p_ingredients:ingr, p_articles:articles, p_choisir:decider}, `${msg} · 📚 ajouté à la banque`)
+        : await act('proposer_repas', {p_jour:f.dataset.j, p_titre:titre, p_ingredients:ingr, p_choisir:decider}, msg);
       if (ok && S.sheet && S.sheet.type === 'suggestion') fermer();
       break;
     }
+    case 'sugg-banque':
+      // Touche « Entrée » dans la recherche : rien à envoyer, on choisit en touchant un repas.
+      toast('Touche un repas de la liste pour le choisir.');
+      break;
     case 'plat': {
       const id = f.dataset.id || null;
       const articles = String(v.articles || '').split('\n').map(x => x.trim()).filter(Boolean);
@@ -1932,11 +2048,38 @@ document.addEventListener('submit', async e => {
   }
   if (btn && document.body.contains(btn)) btn.disabled = false;
 });
+// Prendre un repas de la banque pour le jour j, en un toucher (fenêtre de la banque ou formulaire hors banque).
+// Parent : il devient le souper décidé (s'il est déjà suggéré ce jour-là, c'est cette suggestion qui est décidée).
+// Enfant : il devient une suggestion (avertissement si déjà suggéré).
+async function prendreRepasBanque(j, pl, el){
+  if (el.disabled) return;
+  el.disabled = true;
+  const parent = moi().parent, cle = x => clePlat(x) || norm(x).trim();
+  const deja = S.data.suggestions.find(x => x.jour === j && cle(x.titre) === cle(pl.nom));
+  const msg = parent ? `✅ ${pl.nom} : c'est le souper!` : '💡 Suggestion ajoutée';
+  let fait;
+  if (parent && deja) fait = await act('choisir_repas', {p_id:deja.id}, msg);
+  else if (!parent && deja && !(await confirmerDoublonJour(j, pl.nom))) fait = false;
+  else fait = await act('proposer_repas', {p_jour:j, p_titre:pl.nom, p_ingredients:pl.ingredients || '', p_choisir:parent}, msg);
+  if (fait && S.sheet && ['suggestion', 'suggestion_banque'].includes(S.sheet.type)) fermer();
+  else if (document.body.contains(el)) el.disabled = false;
+}
+// Doublon le même jour (même clé que la banque : « Tacos poulet » = « Tacos au poulet ») : on avertit, on laisse ajouter.
+async function confirmerDoublonJour(j, titre){
+  const cle = x => clePlat(x) || norm(x).trim();
+  const dbl = S.data.suggestions.find(x => x.jour === j && cle(x.titre) === cle(titre));
+  return !dbl || await demander({titre:'Repas déjà suggéré', message:`${dbl.titre} est déjà suggéré ce jour-là.${voteOuvert(j) ? ' Vote plutôt pour lui!' : ''} Ajouter quand même ?`, oui:'Ajouter quand même'});
+}
 document.addEventListener('input', e => {
   if (e.target.matches('[data-banque]')){ S.banqueQ = e.target.value; $('#banque-liste').innerHTML = listeBanque(S.banqueQ); return; }
+  if (e.target.matches('[data-sb-q]')){
+    const f = e.target.form;
+    f.querySelector('.sb-liste').innerHTML = listeSuggBanque(f.dataset.j, e.target.value, '');
+    return;
+  }
   const f = e.target.form;
   if (!f || f.dataset.f !== 'sugg') return;
-  if (e.target.name === 'titre') f.querySelector('.choix-banque').innerHTML = htmlChoixBanque(e.target.value);
+  if (e.target.name === 'titre'){ f.querySelector('.choix-banque').innerHTML = htmlChoixBanque(e.target.value); majAjoutBanque(f); }
   const txt = `${f.elements.titre.value} ${f.elements.ingredients.value}`.trim();
   f.querySelector('.apercu').innerHTML = txt ? resumeFlags(f.dataset.j, txt) : '';
 });
